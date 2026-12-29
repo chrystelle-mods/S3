@@ -1,9 +1,13 @@
 #include "Storage.h"
 
+#include "ContainerList.h"
 #include "Home.h"
 
 namespace
 {
+    std::mutex               historyLock;
+    std::vector<std::string> history;
+
     bool IsStorable(RE::TESBoundObject& a_object)
     {
         return a_object.GetPlayable() && !a_object.IsGold() && !a_object.IsLockpick() && !a_object.IsKey();
@@ -64,7 +68,8 @@ namespace S3::Storage
             return;
         }
 
-        const auto containers = Home::GetContainers(player->GetParentCell());
+        auto containers = Home::GetContainers(player->GetParentCell());
+        std::erase_if(containers, [](const auto* a_ref) { return ContainerList::IsUnlinked(a_ref->GetFormID()); });
         logger::info("Power used in cell {:08X}: {} containers",
                      player->GetParentCell() ? player->GetParentCell()->GetFormID() : 0, containers.size());
         if (containers.empty()) {
@@ -91,7 +96,8 @@ namespace S3::Storage
             }
         }
 
-        std::int32_t total = 0;
+        std::int32_t             total = 0;
+        std::vector<std::string> lines;
         const auto   inventory = player->GetInventory(IsStorable);
         for (const auto& [object, data] : inventory) {
             const auto& [count, entry] = data;
@@ -106,10 +112,30 @@ namespace S3::Storage
                 logger::info("Stored {} x '{}' in {:08X} '{}'", moved, object->GetName(),
                              target->second.container->GetFormID(), target->second.container->GetDisplayFullName());
                 total += moved;
+                lines.push_back(std::format("Moved {} {} to {} in {}", moved, object->GetName(),
+                                            target->second.container->GetDisplayFullName(),
+                                            Home::CellName(target->second.container)));
             }
+        }
+
+        {
+            std::scoped_lock guard(historyLock);
+            history = std::move(lines);
         }
 
         const auto message = total == 0 ? "Nothing to store"s : std::format("Stored {} item{}", total, total == 1 ? "" : "s");
         RE::SendHUDMessage::ShowHUDMessage(message.c_str());
+    }
+
+    std::vector<std::string> GetHistory()
+    {
+        std::scoped_lock guard(historyLock);
+        return history;
+    }
+
+    void ClearHistory()
+    {
+        std::scoped_lock guard(historyLock);
+        history.clear();
     }
 }

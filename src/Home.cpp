@@ -43,6 +43,24 @@ namespace S3::Home
         return a_ref && IsPlayerHome(CellOf(a_ref));
     }
 
+    std::string CellName(const RE::TESObjectREFR* a_ref)
+    {
+        const auto* cell = a_ref ? CellOf(a_ref) : nullptr;
+        if (!cell) {
+            return "Unknown location";
+        }
+        if (const char* name = cell->GetFullName(); name && *name) {
+            return name;
+        }
+        if (const auto* location = cell->GetLocation(); location && location->GetFullName() && *location->GetFullName()) {
+            return location->GetFullName();
+        }
+        if (const auto* world = cell->GetRuntimeData().worldSpace; world && world->GetFullName() && *world->GetFullName()) {
+            return world->GetFullName();
+        }
+        return std::format("Cell {:08X}", cell->GetFormID());
+    }
+
     bool IsUsableContainer(RE::TESObjectREFR* a_ref)
     {
         if (!a_ref || a_ref->IsDeleted() || a_ref->IsDisabled()) {

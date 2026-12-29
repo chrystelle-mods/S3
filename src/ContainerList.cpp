@@ -2,17 +2,49 @@
 
 #include "Crafting.h"
 #include "Home.h"
+#include "Storage.h"
 
 namespace
 {
     constexpr std::uint32_t kPluginID = 'S3ST';
     constexpr std::uint32_t kRecordList = 'LIST';
+    constexpr std::uint32_t kRecordUnlinked = 'UNLK';
     constexpr std::uint32_t kVersion = 1;
     constexpr std::uint32_t kMaxSaved = 0x10000;
     constexpr RE::FormID    kPlayerRef = 0x14;
 
     std::mutex           lock;
     std::set<RE::FormID> containers;
+    std::set<RE::FormID> unlinked;
+
+    struct Names
+    {
+        std::string name;
+        std::string cell;
+    };
+    std::map<RE::FormID, Names> names;
+
+    // Game thread only. The menu reads the copies.
+    void RememberNames(RE::TESObjectREFR* a_container)
+    {
+        Names entry{ a_container->GetDisplayFullName(), S3::Home::CellName(a_container) };
+        std::scoped_lock guard(lock);
+        names[a_container->GetFormID()] = std::move(entry);
+    }
+
+    std::vector<S3::ContainerList::Entry> MakeEntries(const std::set<RE::FormID>& a_ids)
+    {
+        std::vector<S3::ContainerList::Entry> result;
+        for (const auto id : a_ids) {
+            const auto found = names.find(id);
+            if (found == names.end()) {
+                result.push_back({ id, std::format("Container {:08X}", id), "Unknown location" });
+            } else {
+                result.push_back({ id, found->second.name, found->second.cell });
+            }
+        }
+        return result;
+    }
 
     // Without this the game drops an ordinary chest when its cell unloads. The persistent flag alone is not enough
     // to skip it: a script can hold a reference for a moment and then let it go.
@@ -29,7 +61,7 @@ namespace
 
     void TryAdd(RE::FormID a_id)
     {
-        if (S3::ContainerList::Contains(a_id)) {
+        if (S3::ContainerList::Contains(a_id) || S3::ContainerList::IsUnlinked(a_id)) {
             return;
         }
         auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_id);
@@ -43,6 +75,7 @@ namespace
             }
         }
         KeepAvailable(ref);
+        RememberNames(ref);
         {
             std::scoped_lock guard(lock);
             containers.insert(a_id);
@@ -76,17 +109,23 @@ namespace
         }
     };
 
+    void SaveRecord(SKSE::SerializationInterface* a_interface, std::uint32_t a_type, const std::set<RE::FormID>& a_ids)
+    {
+        if (!a_interface->OpenRecord(a_type, kVersion)) {
+            logger::error("Could not save container record {:08X}", a_type);
+            return;
+        }
+        a_interface->WriteRecordData(static_cast<std::uint32_t>(a_ids.size()));
+        for (const auto id : a_ids) {
+            a_interface->WriteRecordData(id);
+        }
+    }
+
     void OnSave(SKSE::SerializationInterface* a_interface)
     {
         std::scoped_lock guard(lock);
-        if (!a_interface->OpenRecord(kRecordList, kVersion)) {
-            logger::error("Could not save the container list");
-            return;
-        }
-        a_interface->WriteRecordData(static_cast<std::uint32_t>(containers.size()));
-        for (const auto id : containers) {
-            a_interface->WriteRecordData(id);
-        }
+        SaveRecord(a_interface, kRecordList, containers);
+        SaveRecord(a_interface, kRecordUnlinked, unlinked);
     }
 
     void OnRevert(SKSE::SerializationInterface*)
@@ -94,19 +133,24 @@ namespace
         {
             std::scoped_lock guard(lock);
             containers.clear();
+            unlinked.clear();
+            names.clear();
         }
+        S3::Storage::ClearHistory();
         S3::Crafting::Invalidate();
     }
 
     void OnLoad(SKSE::SerializationInterface* a_interface)
     {
         std::set<RE::FormID> loaded;
+        std::set<RE::FormID> loadedUnlinked;
         std::uint32_t        type = 0;
         std::uint32_t        version = 0;
         std::uint32_t        length = 0;
         while (a_interface->GetNextRecordInfo(type, version, length)) {
             std::uint32_t count = 0;
-            if (type != kRecordList || version != kVersion ||
+            auto* target = type == kRecordList ? &loaded : type == kRecordUnlinked ? &loadedUnlinked : nullptr;
+            if (!target || version != kVersion ||
                 a_interface->ReadRecordData(count) != sizeof(count) || count > kMaxSaved) {
                 logger::warn("Skipped an unreadable container list record");
                 continue;
@@ -118,14 +162,18 @@ namespace
                     break;
                 }
                 if (a_interface->ResolveFormID(id, id)) {
-                    loaded.insert(id);
+                    target->insert(id);
                 }
             }
         }
-        logger::info("Loaded {} containers", loaded.size());
+        for (const auto id : loadedUnlinked) {
+            loaded.erase(id);
+        }
+        logger::info("Loaded {} containers, {} unlinked", loaded.size(), loadedUnlinked.size());
         {
             std::scoped_lock guard(lock);
             containers = std::move(loaded);
+            unlinked = std::move(loadedUnlinked);
         }
         S3::Crafting::Invalidate();
     }
@@ -155,12 +203,24 @@ namespace S3::ContainerList
         for (const auto id : ids) {
             if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id)) {
                 KeepAvailable(ref);
+                RememberNames(ref);
             } else {
                 ++missing;
                 logger::warn("Container {:08X} is on the list but not available", id);
             }
         }
         logger::info("{} of {} listed containers are available", ids.size() - missing, ids.size());
+
+        std::vector<RE::FormID> off;
+        {
+            std::scoped_lock guard(lock);
+            off.assign(unlinked.begin(), unlinked.end());
+        }
+        for (const auto id : off) {
+            if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id)) {
+                RememberNames(ref);
+            }
+        }
     }
 
     std::vector<RE::FormID> GetAll()
@@ -173,5 +233,49 @@ namespace S3::ContainerList
     {
         std::scoped_lock guard(lock);
         return containers.contains(a_id);
+    }
+
+    bool IsUnlinked(RE::FormID a_id)
+    {
+        std::scoped_lock guard(lock);
+        return unlinked.contains(a_id);
+    }
+
+    std::vector<Entry> GetLinked()
+    {
+        std::scoped_lock guard(lock);
+        return MakeEntries(containers);
+    }
+
+    std::vector<Entry> GetUnlinked()
+    {
+        std::scoped_lock guard(lock);
+        return MakeEntries(unlinked);
+    }
+
+    void Unlink(RE::FormID a_id)
+    {
+        {
+            std::scoped_lock guard(lock);
+            if (!containers.erase(a_id)) {
+                return;
+            }
+            unlinked.insert(a_id);
+        }
+        S3::Crafting::Invalidate();
+        logger::info("Unlinked container {:08X}", a_id);
+    }
+
+    void Link(RE::FormID a_id)
+    {
+        {
+            std::scoped_lock guard(lock);
+            if (!unlinked.erase(a_id)) {
+                return;
+            }
+            containers.insert(a_id);
+        }
+        S3::Crafting::Invalidate();
+        logger::info("Linked container {:08X}", a_id);
     }
 }
